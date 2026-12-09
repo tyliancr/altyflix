@@ -933,6 +933,24 @@ export async function testGatewayToken({ provider, token }) {
 }
 
 /**
+ * Récupère les pistes audio intégrées d'un flux MKV/MP4 via ffprobe côté backend
+ */
+export async function fetchEmbeddedAudioTracks(streamUrl) {
+    if (!streamUrl || !/^https?:\/\//i.test(streamUrl)) return [];
+    const s = createTimeoutSignal(3500);
+    try {
+        const res = await fetch(apiUrl(`/api/embedded-audio?url=${encodeURIComponent(streamUrl)}`), { signal: s.signal });
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data?.audioTracks) ? data.audioTracks : [];
+    } catch {
+        return [];
+    } finally {
+        s.cleanup();
+    }
+}
+
+/**
  * Recherche les sous-titres disponibles pour un film ou un épisode
  */
 export async function fetchSubtitlesForContent({ id, imdbId: initialImdbId, type = 'movie', season = 1, episode = 1, filename = '', streamUrl = '' }) {

@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { getMovieDetails, getSeasonDetails, getSeriesDetails } from '../../services/tmdb';
 import { recordView } from '../../services/statsService';
-import { resolvePlaybackStreams, pollStreamStatus, fetchSubtitlesForContent, fetchSubtitleCues, apiUrl } from '../../services/streamingGateway';
+import { resolvePlaybackStreams, pollStreamStatus, fetchSubtitlesForContent, fetchEmbeddedAudioTracks, fetchSubtitleCues, apiUrl } from '../../services/streamingGateway';
 import { Scrubber, AudioSubsPanel, SpeedPanel, EpisodesPanel, SpeedIcon } from './PlayerPanels';
 import { formatClock, canBrowserDecodeAc3 } from './playerUtils';
 import { IN_TV_APP, moveFocusWithin } from '../../hooks/useTVNavigation';
@@ -108,6 +108,8 @@ export default function NetflixPlayer({
     const [availableSubtitles, setAvailableSubtitles] = useState([]);
     const [selectedSubtitleId, setSelectedSubtitleId] = useState('off');
     const [currentAudioLang, setCurrentAudioLang] = useState('vf');
+    const [embeddedAudioTracks, setEmbeddedAudioTracks] = useState([]);
+    const [selectedAudioIndex, setSelectedAudioIndex] = useState(null);
     const [centerAction, setCenterAction] = useState(null); // 'play' | 'pause' | null
     const autoplayMutedRef = useRef(false);
     const isAc3Supported = useMemo(() => canBrowserDecodeAc3(), []);
@@ -632,9 +634,19 @@ export default function NetflixPlayer({
             transcodeOffsetRef.current = 0;
         }
 
-        const effectiveLoadUrl = (isTranscoded && startPos > 5)
-            ? `${streamUrl}${streamUrl.includes('?') ? '&' : '?'}t=${startPos}`
-            : streamUrl;
+        let effectiveLoadUrl = streamUrl;
+        if (isTranscoded && startPos > 5) {
+            try {
+                const parsed = new URL(streamUrl, window.location.origin);
+                parsed.searchParams.set('t', String(Math.floor(startPos)));
+                effectiveLoadUrl = parsed.origin === window.location.origin
+                    ? `${parsed.pathname}${parsed.search}`
+                    : parsed.toString();
+            } catch {
+                const base = streamUrl.replace(/([&?])t=\d+/, '');
+                effectiveLoadUrl = `${base}${base.includes('?') ? '&' : '?'}t=${Math.floor(startPos)}`;
+            }
+        }
 
         // Capture la fonction de sauvegarde liée à CET épisode pour que le cleanup ne corrompe jamais le suivant
         const saveForThisEpisode = saveCurrentProgress;
@@ -1413,6 +1425,38 @@ export default function NetflixPlayer({
         return () => { active = false; };
     }, [id, isTv, season, episode, hasActiveStream, activeStreamFilename, activeStreamRawUrl, activeStreamIsVo, streamMode, handleSelectSubtitle]);
 
+    // Chargement des pistes audio intégrées (MKV/MP4) via ffprobe
+    const activeStreamUrl = activeStream?.url || '';
+    const activeStreamIsFrench = Boolean(activeStream?.isFrench);
+    useEffect(() => {
+        let active = true;
+        if (!activeStreamRawUrl) {
+            setEmbeddedAudioTracks([]);
+            setSelectedAudioIndex(null);
+            return;
+        }
+        fetchEmbeddedAudioTracks(activeStreamRawUrl).then(tracks => {
+            if (!active) return;
+            setEmbeddedAudioTracks(tracks);
+            try {
+                const parsed = new URL(activeStreamUrl, window.location.origin);
+                const idxParam = parsed.searchParams.get('audioIndex');
+                if (idxParam !== null && /^\d+$/.test(idxParam)) {
+                    setSelectedAudioIndex(Number(idxParam));
+                    return;
+                }
+            } catch { /* ignore */ }
+            const wantVo = Boolean(activeStreamRawUrl && !activeStreamIsFrench);
+            const matched = (wantVo
+                ? tracks.find(t => !t.isFrench)
+                : tracks.find(t => t.isFrench)) || tracks.find(t => t.isDefault) || tracks[0];
+            setSelectedAudioIndex(matched ? matched.index : null);
+        }).catch(() => {
+            if (active) setEmbeddedAudioTracks([]);
+        });
+        return () => { active = false; };
+    }, [activeStreamRawUrl, activeStreamUrl, activeStreamIsFrench]);
+
     // Sélection de la langue audio (VF vs VO) avec bascule Auto-VOSTFR immédiate (y compris piste audio MULTi via FFmpeg)
     const handleSelectAudioLang = (lang) => {
         const subs = availableSubtitlesRef.current || [];
@@ -1466,6 +1510,34 @@ export default function NetflixPlayer({
                 handleSelectStream(voStream);
             }
         }
+    };
+
+    const handleSelectAudioTrack = (track) => {
+        if (!track || !activeStream) return;
+        let rawUrl = activeStream.directUrl || activeStream.originalUrl || (typeof activeStream.url === 'string' && /^https?:\/\//i.test(activeStream.url) ? activeStream.url : '');
+        if (!rawUrl && typeof activeStream.url === 'string' && activeStream.url.includes('/api/video-stream')) {
+            try {
+                const parsed = new URL(activeStream.url, window.location.origin);
+                rawUrl = parsed.searchParams.get('url') || '';
+            } catch { /* ignore */ }
+        }
+        if (!rawUrl) {
+            handleSelectAudioLang(track.isFrench ? 'vf' : 'vo');
+            return;
+        }
+        const targetLang = track.isFrench ? 'vf' : 'vo';
+        const remuxUrl = apiUrl(`/api/video-stream?audio=aac&audioIndex=${track.index}&lang=${targetLang}&url=${encodeURIComponent(rawUrl)}`);
+        setSelectedAudioIndex(track.index);
+        handleSelectStream({
+            ...activeStream,
+            url: remuxUrl,
+            directUrl: rawUrl,
+            isFrench: track.isFrench,
+            isTranscoded: true,
+            audioRemuxed: true,
+            isWebAudioSafe: true,
+            hasUnsupportedAudio: false
+        });
     };
 
     // Clavier et télécommande.
@@ -2039,6 +2111,9 @@ export default function NetflixPlayer({
                             hasTrueVf={hasTrueVf}
                             currentAudioLang={currentAudioLang}
                             onSelectAudio={handleSelectAudioLang}
+                            audioTracks={embeddedAudioTracks}
+                            selectedAudioIndex={selectedAudioIndex}
+                            onSelectAudioTrack={handleSelectAudioTrack}
                             subtitles={availableSubtitles}
                             selectedSubtitleId={selectedSubtitleId}
                             onSelectSubtitle={(subId) => {

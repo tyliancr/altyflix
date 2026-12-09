@@ -236,26 +236,31 @@ function splitSubtitleLabel(label = '') {
     return m ? { name: m[1], badge: m[2] } : { name: label, badge: null };
 }
 
-function streamLabel(st) {
-    let base = '';
-    if (st.qualityLabel) {
-        base = st.qualityLabel
-            .replace(/·\s*VF\b/g, '· Français')
-            .replace(/·\s*VO\b/g, '· Version originale')
-            .replace(/\s*\(Stéréo AAC\)/gi, '');
-    } else {
-        const tier = st.tierKey === '4k' ? '4K Ultra HD' : (st.tierKey === '1080p' ? 'Full HD' : (st.tierKey === '720p' ? 'HD' : (st.quality || 'HD')));
-        const lang = st.isFrench ? 'Français' : (st.isVostfr ? 'Sous-titré' : 'Version originale');
-        base = `${tier} · ${lang}`;
-    }
-    if (st.hasUnsupportedAudio && !base.includes('Dolby')) {
-        base += ' (Dolby)';
-    }
-    return base;
+function extractTorrentMeta(st) {
+    const raw = String(st?.rawTitle || '');
+    const indexerMatch = raw.match(/⚙️\s*([^\n\r]+)/);
+    const indexer = indexerMatch ? indexerMatch[1].trim() : (st?.provider === 'frenchio' ? 'Frenchio' : 'Torrentio');
+    const res = st?.quality || (st?.tierKey === '4k' ? '4K' : st?.tierKey === '1080p' ? '1080p' : st?.tierKey === '720p' ? '720p' : 'HD');
+    const prefix = (st?.isCached || st?.verifiedReady) ? '[TB+]' : '[TB]';
+    const providerLabel = st?.provider === 'frenchio' ? 'Frenchio' : 'Torrentio';
+    const title = `${prefix} ${providerLabel} ${res}`;
+    const flags = [];
+    if (st?.isFrench) flags.push('🇫🇷');
+    if (st?.isVostfr && !st?.isFrench) flags.push('VOSTFR');
+    if (/\bmulti\b/i.test(`${st?.filename || ''} ${raw}`)) flags.push('Multi');
+    return {
+        title,
+        filename: st?.filename || raw.split('\n')[0] || 'Source vidéo',
+        seeds: Number.isFinite(Number(st?.seeds)) ? Number(st.seeds) : null,
+        size: st?.size || '',
+        indexer,
+        flags: flags.join(' · '),
+        ready: Boolean(st?.isCached || st?.verifiedReady) && !st?.isDownloading
+    };
 }
 
 /* ------------------------------------------------------------------ */
-/* Audio, sous-titres et qualité                                        */
+/* Pistes audio, sous-titres et torrents                               */
 /* ------------------------------------------------------------------ */
 export function AudioSubsPanel({
     compact,
@@ -263,6 +268,9 @@ export function AudioSubsPanel({
     hasTrueVf,
     currentAudioLang,
     onSelectAudio,
+    audioTracks = [],
+    selectedAudioIndex = null,
+    onSelectAudioTrack,
     subtitles,
     selectedSubtitleId,
     onSelectSubtitle,
@@ -272,87 +280,188 @@ export function AudioSubsPanel({
     subtitlesAlwaysOn,
     onToggleAlwaysOn
 }) {
-    // Ne proposer QUE des sources réellement prêtes, en cache, fonctionnelles et non mortes
-    const rawPlayable = (Array.isArray(streams) ? streams : [])
-        .filter(st => !st.isDead && (st.isCached || st.verifiedReady) && !st.isDownloading && (!st.isAvi || st.isTranscoded));
-
-    // Filtrer les pistes Dolby (AC-3/E-AC-3) non transcodées si le navigateur ne sait pas les décoder (sinon vidéo muette)
+    const allStreams = (Array.isArray(streams) ? streams : []).filter(st => !st.isDead);
     const ac3Supported = canBrowserDecodeAc3();
-    const browserAudioPlayable = rawPlayable.filter(st => ac3Supported || st.isTranscoded || !st.hasUnsupportedAudio);
-    const playableStreams = browserAudioPlayable.length > 0 ? browserAudioPlayable : rawPlayable;
-    
-    // Déduplication par label pour garantir que chaque bouton est unique et actionnable
-    const distinctStreams = [];
-    const seenLabels = new Set();
-    for (const st of playableStreams) {
-        const lbl = streamLabel(st);
-        if (!seenLabels.has(lbl)) {
-            seenLabels.add(lbl);
-            distinctStreams.push(st);
-        }
-    }
+    const sortedStreams = [...allStreams].sort((a, b) => {
+        const aReady = (a.isCached || a.verifiedReady) && !a.isDownloading ? 1 : 0;
+        const bReady = (b.isCached || b.verifiedReady) && !b.isDownloading ? 1 : 0;
+        if (aReady !== bReady) return bReady - aReady;
+        return (Number(b.seeds) || 0) - (Number(a.seeds) || 0);
+    });
 
-    const showSources = distinctStreams.length > 1;
-    const hasVo = distinctStreams.some(s =>
+    const hasEmbeddedAudio = Array.isArray(audioTracks) && audioTracks.length > 0;
+    const hasVo = sortedStreams.some(s =>
         !s.isFrench || /\bmulti\b|multi\s*audio/i.test(`${s.filename || ''} ${s.rawTitle || ''}`)
     );
+
+    const fallbackAudioCards = [];
+    if (hasTrueVf) {
+        fallbackAudioCards.push({
+            id: 'vf',
+            label: 'Français',
+            detail: 'Piste française (VF)',
+            selected: currentAudioLang === 'vf',
+            onClick: () => onSelectAudio('vf')
+        });
+    }
+    if (hasVo || !hasTrueVf) {
+        fallbackAudioCards.push({
+            id: 'vo',
+            label: 'Version originale',
+            detail: activeStream?.hasUnsupportedAudio && !ac3Supported ? 'Compatibility Track (AAC)' : 'Piste originale',
+            selected: currentAudioLang === 'vo' || !hasTrueVf,
+            onClick: () => onSelectAudio('vo')
+        });
+    }
+
     return (
-        <Panel compact={compact} title="Audio et sous-titres" onClose={onClose} wide>
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
-                <section className="space-y-1">
-                    <SectionTitle>Audio</SectionTitle>
-                    {hasTrueVf && (
-                        <OptionRow selected={currentAudioLang === 'vf'} onClick={() => onSelectAudio('vf')}>Français</OptionRow>
-                    )}
-                    {(hasVo || !hasTrueVf) && (
-                        <OptionRow selected={currentAudioLang === 'vo' || !hasTrueVf} onClick={() => onSelectAudio('vo')}>Version originale</OptionRow>
-                    )}
-                </section>
-
-                <section className="space-y-1">
-                    <SectionTitle>Sous-titres</SectionTitle>
-                    <OptionRow selected={selectedSubtitleId === 'off'} onClick={() => onSelectSubtitle('off')}>Désactivés</OptionRow>
-                    {subtitles.map(sub => {
-                        const { name, badge } = splitSubtitleLabel(sub.label);
-                        const versionBadge = sub.hint || badge;
-                        return (
-                            <OptionRow key={sub.id} selected={selectedSubtitleId === sub.id} onClick={() => onSelectSubtitle(sub.id)} badge={versionBadge}>
-                                {name}
-                            </OptionRow>
-                        );
-                    })}
-                    <Switch checked={subtitlesAlwaysOn} onToggle={onToggleAlwaysOn}>Toujours activer</Switch>
-                </section>
-            </div>
-
-            {showSources && (
-                <section className="mt-4 border-t border-white/[0.08] pt-3.5">
-                    <SectionTitle>Qualité vidéo</SectionTitle>
-                    <div className="mt-2 flex flex-wrap gap-1.5 px-1">
-                        {distinctStreams.map(st => {
-                            const selected = (activeStream?.id != null && activeStream.id === st.id) ||
-                                (activeStream?.url != null && (activeStream.url === st.url || (st.directUrl && activeStream.url === st.directUrl))) ||
-                                (Boolean(activeStream) && streamLabel(activeStream) === streamLabel(st));
+        <Panel compact={compact} title="Pistes audio & Torrents" onClose={onClose} wide>
+            <div className="space-y-4">
+                {/* 1. Pistes audio (même verre fumé sombre qu'Altyflix) */}
+                <section className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
+                    <h3 className="mb-2.5 px-1.5 text-[15px] font-bold tracking-tight text-white">Pistes audio</h3>
+                    <div className="space-y-1">
+                        {hasEmbeddedAudio ? audioTracks.map((track) => {
+                            const selected = selectedAudioIndex === track.index;
                             return (
                                 <button
-                                    key={st.id || st.url}
+                                    key={track.index}
                                     type="button"
                                     aria-pressed={selected}
-                                    onClick={() => onSelectStream(st)}
-                                    className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-all duration-150 cursor-pointer active:scale-95 ${
+                                    onClick={() => onSelectAudioTrack?.(track)}
+                                    className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors duration-150 cursor-pointer ${
                                         selected
-                                            ? 'bg-white text-black shadow-sm'
-                                            : 'bg-white/[0.08] text-white/75 hover:bg-white/[0.15] hover:text-white'
+                                            ? 'liquid-glass-card-active text-white'
+                                            : 'liquid-glass-card-idle text-white/85'
                                     }`}
                                 >
-                                    {streamLabel(st)}
+                                    <div className="min-w-0 flex-1">
+                                        <div className="truncate text-[14.5px] font-medium leading-snug text-white">
+                                            {track.label}
+                                        </div>
+                                        <div className="truncate text-[12px] leading-snug text-white/50">
+                                            {track.detail}
+                                        </div>
+                                    </div>
+                                    {selected && (
+                                        <span className="h-2.5 w-2.5 flex-none rounded-full bg-[#22c55e] shadow-[0_0_8px_rgba(34,197,94,0.7)]" aria-hidden="true" />
+                                    )}
                                 </button>
+                            );
+                        }) : fallbackAudioCards.map((item) => (
+                            <button
+                                key={item.id}
+                                type="button"
+                                aria-pressed={item.selected}
+                                onClick={item.onClick}
+                                className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors duration-150 cursor-pointer ${
+                                    item.selected
+                                        ? 'liquid-glass-card-active text-white'
+                                        : 'liquid-glass-card-idle text-white/85'
+                                }`}
+                            >
+                                <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[14.5px] font-medium leading-snug text-white">
+                                        {item.label}
+                                    </div>
+                                    <div className="truncate text-[12px] leading-snug text-white/50">
+                                        {item.detail}
+                                    </div>
+                                </div>
+                                {item.selected && (
+                                    <span className="h-2.5 w-2.5 flex-none rounded-full bg-[#22c55e] shadow-[0_0_8px_rgba(34,197,94,0.7)]" aria-hidden="true" />
+                                )}
+                            </button>
+                        ))}
+                    </div>
+                </section>
+
+                {/* 2. Sous-titres (compact) */}
+                <section className="rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3">
+                    <SectionTitle>Sous-titres</SectionTitle>
+                    <div className="space-y-0.5">
+                        <OptionRow selected={selectedSubtitleId === 'off'} onClick={() => onSelectSubtitle('off')}>Désactivés</OptionRow>
+                        {subtitles.map(sub => {
+                            const { name, badge } = splitSubtitleLabel(sub.label);
+                            const versionBadge = sub.hint || badge;
+                            return (
+                                <OptionRow key={sub.id} selected={selectedSubtitleId === sub.id} onClick={() => onSelectSubtitle(sub.id)} badge={versionBadge}>
+                                    {name}
+                                </OptionRow>
                             );
                         })}
                     </div>
+                    <Switch checked={subtitlesAlwaysOn} onToggle={onToggleAlwaysOn}>Toujours activer</Switch>
                 </section>
-            )}
 
+                {/* 3. Torrents en dessous */}
+                {sortedStreams.length > 0 && (
+                    <section className="space-y-2">
+                        <div className="flex items-center justify-between px-1">
+                            <span className="text-[12px] font-medium text-white/60">
+                                Torrents disponibles ({sortedStreams.length})
+                            </span>
+                            {hasTrueVf && (
+                                <span className="text-[11px] font-medium text-white/55">Multi Audio / 🇫🇷</span>
+                            )}
+                        </div>
+                        <div className="space-y-2">
+                            {sortedStreams.map((st, idx) => {
+                                const meta = extractTorrentMeta(st);
+                                const selected = (activeStream?.id != null && activeStream.id === st.id) ||
+                                    (activeStream?.url != null && (activeStream.url === st.url || (st.directUrl && activeStream.url === st.directUrl)));
+                                return (
+                                    <button
+                                        key={st.id || st.url || idx}
+                                        type="button"
+                                        aria-pressed={selected}
+                                        onClick={() => onSelectStream(st)}
+                                        className={`flex w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors duration-150 cursor-pointer ${
+                                            selected
+                                                ? 'border-[#22c55e]/60 bg-white/[0.11]'
+                                                : 'border-white/[0.07] bg-white/[0.05] hover:bg-white/[0.09]'
+                                        }`}
+                                    >
+                                        <div className="min-w-0 flex-1 space-y-1">
+                                            <div className="flex items-center gap-2">
+                                                <span className="truncate text-[14px] font-bold text-white">
+                                                    {meta.title}
+                                                </span>
+                                                {selected && (
+                                                    <span className="rounded bg-[#22c55e]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#4ade80]">
+                                                        En cours
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <p className="line-clamp-2 break-all text-[11.5px] leading-snug text-white/65">
+                                                {meta.filename}
+                                            </p>
+                                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-white/55">
+                                                {meta.seeds !== null && <span>👤 {meta.seeds}</span>}
+                                                {meta.size && <span>💾 {meta.size}</span>}
+                                                {meta.indexer && <span>⚙️ {meta.indexer}</span>}
+                                                {meta.flags && <span>{meta.flags}</span>}
+                                            </div>
+                                        </div>
+                                        <span
+                                            className={`grid h-9 w-9 flex-none place-items-center rounded-full transition-transform duration-150 ${
+                                                meta.ready
+                                                    ? 'bg-[#22c55e] text-white shadow-[0_2px_10px_rgba(34,197,94,0.35)]'
+                                                    : 'bg-white/15 text-white/75'
+                                            }`}
+                                            aria-hidden="true"
+                                        >
+                                            <svg className="ml-0.5 h-3.5 w-3.5 fill-current" viewBox="0 0 24 24">
+                                                <path d="M8 5v14l11-7z" />
+                                            </svg>
+                                        </span>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    </section>
+                )}
+            </div>
         </Panel>
     );
 }

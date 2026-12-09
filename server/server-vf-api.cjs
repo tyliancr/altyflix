@@ -111,7 +111,7 @@ async function probeMediaStreams(resolvedUrl) {
         '-rw_timeout', '8000000',
         '-probesize', '500000',
         '-analyzeduration', '500000',
-        '-show_entries', 'stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=forced,default',
+        '-show_entries', 'stream=index,codec_type,codec_name,channels,channel_layout,profile:stream_tags=language,title:stream_disposition=forced,default',
         '-of', 'json',
         safeUrl
       ], { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -228,6 +228,65 @@ function extractEmbeddedTextSubtitles(streams, encodedSourceUrl) {
     }
   }
   return out;
+}
+
+const AUDIO_LANG_LABELS = {
+  fr: 'Français', fre: 'Français', fra: 'Français',
+  en: 'English', eng: 'English',
+  es: 'Español', spa: 'Español',
+  it: 'Italiano', ita: 'Italiano',
+  de: 'Deutsch', deu: 'Deutsch', ger: 'Deutsch',
+  ja: '日本語', jpn: '日本語',
+  pt: 'Português', por: 'Português',
+  ko: '한국어', kor: '한국어',
+  zh: '中文', zho: '中文', chi: '中文',
+  ru: 'Русский', rus: 'Русский',
+  ar: 'العربية', ara: 'العربية',
+  nl: 'Nederlands', nld: 'Nederlands', dut: 'Nederlands',
+  pl: 'Polski', pol: 'Polski'
+};
+
+function formatAudioTrackDetail(s) {
+  const titleTag = String(s.tags?.title || '').trim();
+  const codec = String(s.codec_name || '').toLowerCase();
+  const profile = String(s.profile || '').trim();
+  const channels = Number(s.channels) || 0;
+  const chLabel = channels === 8 ? '7.1' : (channels === 6 ? '5.1' : (channels === 2 ? '2.0' : (channels === 1 ? '1.0' : '')));
+
+  if (titleTag && titleTag.length >= 3 && !/^(stereo|audio|track\s*\d+|und)$/i.test(titleTag)) {
+    return titleTag;
+  }
+
+  let codecLabel = codec.toUpperCase();
+  if (codec === 'truehd') codecLabel = /atmos/i.test(profile) ? 'TrueHD Atmos' : 'TrueHD';
+  else if (codec === 'eac3') codecLabel = /atmos/i.test(profile) ? 'E-AC-3 Atmos' : 'E-AC-3';
+  else if (codec === 'ac3') codecLabel = 'AC3';
+  else if (codec === 'dts') codecLabel = profile || 'DTS';
+  else if (codec === 'aac') codecLabel = 'AAC';
+  else if (codec === 'opus') codecLabel = 'Opus';
+  else if (codec === 'flac') codecLabel = 'FLAC';
+
+  return [codecLabel, chLabel].filter(Boolean).join(' ') || 'Audio';
+}
+
+function extractEmbeddedAudioTracks(streams) {
+  const audios = (streams || []).filter(s => s && s.codec_type === 'audio' && Number.isInteger(s.index));
+  return audios.map((s, idx) => {
+    const langTag = String(s.tags?.language || '').trim().toLowerCase();
+    const titleTag = String(s.tags?.title || '').trim();
+    const isFrench = ['fre', 'fra', 'fr'].includes(langTag) || /\b(?:french|fran[cç]ais|vff|vfq|vf2|vfi|truefrench|vf|fr)\b/i.test(titleTag);
+    const label = AUDIO_LANG_LABELS[langTag] || (isFrench ? 'Français' : (langTag && langTag !== 'und' ? langTag.toUpperCase() : `Piste ${idx + 1}`));
+    return {
+      index: s.index,
+      lang: langTag || (isFrench ? 'fr' : 'und'),
+      label,
+      detail: formatAudioTrackDetail(s),
+      codec: String(s.codec_name || ''),
+      channels: Number(s.channels) || null,
+      isFrench,
+      isDefault: Boolean(s.disposition?.default === 1)
+    };
+  });
 }
 
 const COMPRESSIBLE_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.svg', '.json', '.webmanifest', '.txt', '.xml']);
@@ -532,6 +591,7 @@ const server = http.createServer(async (req, res) => {
       const ffmpegArgs = [
         '-hide_banner',
         '-loglevel', 'warning',
+        '-fflags', '+genpts',
         '-protocol_whitelist', 'https,tls,tcp',
         '-rw_timeout', '15000000',
         '-reconnect', '1',
@@ -559,11 +619,11 @@ const server = http.createServer(async (req, res) => {
         '-c:a', 'aac',
         '-ac', '2',
         '-b:a', copyVideo ? '192k' : '160k',
-        '-af', 'aresample=async=1000:min_comp=0.020:min_hard_comp=0.100',
+        '-af', 'aresample=async=1',
+        '-max_interleave_delta', '0',
         '-max_muxing_queue_size', '1024',
         '-avoid_negative_ts', 'make_zero',
-        // delay_moov écrit le moov avec les tables elst exactes (priming AAC, B-frames et délais MKV) dès le 1er fragment.
-        '-movflags', 'frag_keyframe+delay_moov+default_base_moof+negative_cts_offsets',
+        '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
         '-f', 'mp4',
         'pipe:1'
       );
@@ -669,8 +729,11 @@ const server = http.createServer(async (req, res) => {
         return sendJSON(res, 403, { error: 'Hôte vidéo non autorisé.' });
       }
       const desiredAudioLang = String(query.lang || 'vf').toLowerCase() === 'vo' ? 'vo' : 'vf';
+      const rawAudioIdx = typeof query.audioIndex === 'string' ? query.audioIndex.trim() : '';
+      const requestedAudioIdx = /^\d{1,2}$/.test(rawAudioIdx) ? Number(rawAudioIdx) : null;
       const probedStreams = await probeMediaStreams(resolvedRemuxUrl);
-      const audioStreamIndex = pickAudioStreamIndex(probedStreams, desiredAudioLang);
+      const hasRequestedIdx = requestedAudioIdx !== null && probedStreams.some(s => s && s.codec_type === 'audio' && s.index === requestedAudioIdx);
+      const audioStreamIndex = hasRequestedIdx ? requestedAudioIdx : pickAudioStreamIndex(probedStreams, desiredAudioLang);
       await spawnFfmpegRemux(resolvedRemuxUrl, { copyVideo: true, audioStreamIndex });
       return;
     }
@@ -820,9 +883,29 @@ const server = http.createServer(async (req, res) => {
       if (!resolvedUrl) return sendJSON(res, 200, { success: true, subtitles: [] });
       const streams = await probeMediaStreams(resolvedUrl);
       const subtitles = extractEmbeddedTextSubtitles(streams, encodeURIComponent(rawTarget));
-      return sendJSON(res, 200, { success: true, subtitles });
+      const audioTracks = extractEmbeddedAudioTracks(streams);
+      return sendJSON(res, 200, { success: true, subtitles, audioTracks });
     } catch {
-      return sendJSON(res, 200, { success: true, subtitles: [] });
+      return sendJSON(res, 200, { success: true, subtitles: [], audioTracks: [] });
+    }
+  }
+
+  if (pathname === '/api/embedded-audio') {
+    const rawTarget = normalizeAllowedUrl(query.url);
+    if (!rawTarget) {
+      return sendJSON(res, 400, { success: false, audioTracks: [], error: 'URL média non autorisée.' });
+    }
+    if (!hasFfprobe()) {
+      return sendJSON(res, 200, { success: true, audioTracks: [] });
+    }
+    try {
+      const resolvedUrl = await resolveSafeRedirects(rawTarget);
+      if (!resolvedUrl) return sendJSON(res, 200, { success: true, audioTracks: [] });
+      const streams = await probeMediaStreams(resolvedUrl);
+      const audioTracks = extractEmbeddedAudioTracks(streams);
+      return sendJSON(res, 200, { success: true, audioTracks });
+    } catch {
+      return sendJSON(res, 200, { success: true, audioTracks: [] });
     }
   }
 

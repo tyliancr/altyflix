@@ -7,6 +7,9 @@ await esbuild.build({
   platform: 'node',
   target: 'node20',
   format: 'esm',
+  banner: {
+    js: "import { createRequire as __createRequire } from 'node:module'; const require = typeof __filename !== 'undefined' ? __createRequire(__filename) : __createRequire(import.meta.url);"
+  },
   outfile: 'netlify/functions/api.mjs',
   minify: false,
   sourcemap: false

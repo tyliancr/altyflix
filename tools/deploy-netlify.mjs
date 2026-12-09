@@ -2,14 +2,14 @@ import { execSync } from 'node:child_process';
 import https from 'node:https';
 import fs from 'node:fs';
 
-const SITE_ID = '8629ec21-dbbd-487f-90f6-f6aaad1e2490';
+const SITE_ID = '6a5df797-64d2-4787-8315-616ca20f95e8';
 const CONFIG_PATH = 'C:\\Users\\Tylian\\AppData\\Roaming\\netlify\\Config\\config.json';
 
 function getNetlifyToken() {
   if (process.env.NETLIFY_AUTH_TOKEN) return process.env.NETLIFY_AUTH_TOKEN;
   try {
     const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-    return cfg.users?.['6a880686efcb74a1a74aa527']?.auth?.token || Object.values(cfg.users || {})[0]?.auth?.token;
+    return (cfg.userId && cfg.users?.[cfg.userId]?.auth?.token) || Object.values(cfg.users || {}).at(-1)?.auth?.token;
   } catch (e) {
     throw new Error('Impossible de trouver le token Netlify : ' + e.message);
   }

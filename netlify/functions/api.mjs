@@ -1226,8 +1226,9 @@ var require_stream_parser = __commonJS({
         isCached = stream._torboxVerifiedCached;
         isDownloading = !isCached;
       }
-      let resolution = "1080p FHD";
-      let tierKey = "1080p";
+      const isAviExt = /\.avi\b/i.test(filename) || /\.avi\b/i.test(fullText);
+      let resolution = "SD / Auto";
+      let tierKey = "sd";
       if (/\b(?:4k|2160p|uhd)\b/i.test(fullText)) {
         resolution = "4K Ultra HD";
         tierKey = "4k";
@@ -1237,7 +1238,7 @@ var require_stream_parser = __commonJS({
       } else if (/\b720p\b/i.test(fullText)) {
         resolution = "720p HD";
         tierKey = "720p";
-      } else if (/\b(?:480p|360p|sd|dvdrip|xvid|divx)\b/i.test(fullText)) {
+      } else if (/\b(?:480p|360p|sd|dvdrip|xvid|divx)\b/i.test(fullText) || isAviExt) {
         resolution = "480p SD";
         tierKey = "480p";
       } else if (/\bhd\b/i.test(fullText)) {
@@ -1528,6 +1529,35 @@ var require_stream_resolver = __commonJS({
       }
       return false;
     }
+    function classifyTvEpisodeMatch(text, season = 1, episode = 1) {
+      const sNum = Number(season) || 1;
+      const eNum = Number(episode) || 1;
+      const norm = String(text || "").replace(/_/g, " ");
+      const seMatches = Array.from(norm.matchAll(/\bs(\d{1,2})[\s._-]*e(\d{1,3})(?:[\s._-]*(?:-|to|à|e)?[\s._-]*e?(\d{1,3}))?\b/gi));
+      const xMatches = Array.from(norm.matchAll(/\b(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?\b/gi));
+      const allMatches = [
+        ...seMatches.map((m) => ({ s: parseInt(m[1], 10), e1: parseInt(m[2], 10), e2: m[3] ? parseInt(m[3], 10) : parseInt(m[2], 10) })),
+        ...xMatches.map((m) => ({ s: parseInt(m[1], 10), e1: parseInt(m[2], 10), e2: m[3] ? parseInt(m[3], 10) : parseInt(m[2], 10) }))
+      ];
+      if (allMatches.length > 0) {
+        const hits = allMatches.some((m) => m.s === sNum && eNum >= m.e1 && eNum <= m.e2);
+        return hits ? "match" : "wrong";
+      }
+      if (sNum === 1) {
+        const epOnly = new RegExp(`\\b(?:ep|episode)[\\s._-]*0?${eNum}\\b`, "i");
+        if (epOnly.test(norm)) return "match";
+      }
+      return "none";
+    }
+    function hasUnrequestedSpinoffMarker(torrentText, titleVariants, contentType = "movie") {
+      const normText = String(torrentText || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ");
+      const normTitles = (Array.isArray(titleVariants) ? titleVariants : [titleVariants]).map((t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ")).join(" ");
+      const markers = ["au pluriel", "making of", "hors serie", "best of", "behind the scenes"];
+      if (String(contentType || "").toLowerCase() === "tv") {
+        markers.push("le film", "the movie");
+      }
+      return markers.some((m) => normText.includes(m) && !normTitles.includes(m));
+    }
     function curateStreams(rawStreams, provider, {
       enableAviTranscode = true,
       enableAudioRemux = enableAviTranscode,
@@ -1536,13 +1566,17 @@ var require_stream_resolver = __commonJS({
       cleanTitle = "",
       titleVariants = [],
       isFrenchOriginal = false,
-      clientAc3 = true
+      clientAc3 = true,
+      season = null,
+      episode = null,
+      releaseYear = null
     } = {}) {
       const preferVo = String(preferredLang || "").toLowerCase() === "vo" || String(preferredLang || "").toLowerCase() === "vostfr";
       const isMovie = String(contentType || "movie").toLowerCase() !== "tv";
+      const hasExplicitEpisode = !isMovie && season != null && episode != null;
       const isHd1080Plus = (s) => s.tierKey === "1080p" || s.tierKey === "4k";
       const allVariants = Array.from(new Set([cleanTitle, ...Array.isArray(titleVariants) ? titleVariants : [titleVariants]].filter(Boolean)));
-      const validAll = rawStreams.filter((s) => {
+      const validAllPre = rawStreams.filter((s) => {
         if (typeof s.url !== "string" || normalizeAllowedUrl2(s.url) === null || isTorrentioErrorStream(s)) return false;
         if (s.isTorboxLibrary && allVariants.length > 0) {
           const combined = `${s.filename || ""} ${s.title || ""} ${s.name || ""}`;
@@ -1552,6 +1586,9 @@ var require_stream_resolver = __commonJS({
       }).map((s, idx) => {
         const normalizedUrl = normalizeAllowedUrl2(s.url);
         const details = parseStreamDetails(s, { isFrenchOriginal });
+        const combinedText = `${details.filename || ""} ${s.title || ""} ${s.name || ""}`;
+        const epMatch = hasExplicitEpisode ? classifyTvEpisodeMatch(combinedText, season, episode) : "match";
+        const isSpinoffMismatch = hasUnrequestedSpinoffMarker(combinedText, allVariants, contentType);
         return {
           id: `stream-${idx}`,
           url: normalizedUrl,
@@ -1587,9 +1624,15 @@ var require_stream_resolver = __commonJS({
           seeds: details.seeds,
           filename: details.filename,
           rawTitle: s.title || s.name || "",
+          epMatch,
+          isSpinoffMismatch,
           provider
         };
-      });
+      }).filter((s) => s.epMatch !== "wrong");
+      const hasExactEpMatch = hasExplicitEpisode && validAllPre.some((s) => s.epMatch === "match");
+      const epFiltered = hasExactEpMatch ? validAllPre.filter((s) => s.epMatch === "match") : validAllPre;
+      const hasNonSpinoff = epFiltered.some((s) => !s.isSpinoffMismatch);
+      const validAll = hasNonSpinoff ? epFiltered.filter((s) => !s.isSpinoffMismatch) : epFiltered;
       const movieHdPool = isMovie ? validAll.filter(isHd1080Plus) : [];
       const anyCachedAll = validAll.some((s) => s.isCached);
       let basePool = isMovie && movieHdPool.length > 0 && (!anyCachedAll || movieHdPool.some((s) => s.isCached)) ? movieHdPool : validAll;
@@ -1627,7 +1670,16 @@ var require_stream_resolver = __commonJS({
         if (st.tierKey === "1080p") score += 45e3;
         else if (st.tierKey === "4k") score += st.isRemuxOrHeavyUnplayable && !enableAudioRemux ? -6e4 : 5e4;
         else if (st.tierKey === "720p") score += isMovie ? -4e4 : 1e4;
-        else score += isMovie ? -8e4 : 0;
+        else score += isMovie ? -8e4 : -5e3;
+        if (releaseYear && Number.isFinite(Number(releaseYear))) {
+          const targetY = Number(releaseYear);
+          const nameOnly = `${st.filename || ""} ${String(st.rawTitle || "").split("\n")[0] || ""}`;
+          const years = Array.from(nameOnly.matchAll(/\b(19\d{2}|20[0-3]\d)\b/g)).map((m) => parseInt(m[1], 10));
+          if (years.length > 0) {
+            if (years.some((y) => Math.abs(y - targetY) <= 1)) score += 25e3;
+            else score -= 8e4;
+          }
+        }
         if (st.isWebAudioSafe && !st.hasUnsupportedAudio) {
           score += !clientAc3 || !enableAudioRemux ? 95e3 : 45e3;
         } else if (st.isWebAudioSafe) {
@@ -2266,6 +2318,7 @@ ${fName}
       let isFrenchOriginal = false;
       let originalTitle = "";
       let cinemetaTitle = "";
+      let releaseYear = null;
       if (safeId && tmdbKey) {
         try {
           const detailUrl = tmdbUrl2(isTv ? `tv/${safeId}/external_ids` : `movie/${safeId}/external_ids`, {}, tmdbKey);
@@ -2307,6 +2360,8 @@ ${fName}
             if (!cleanTitle) cleanTitle = baseData.title || baseData.name || baseData.original_title || baseData.original_name || "";
             originalTitle = baseData.original_title || baseData.original_name || "";
             if (baseData.original_language === "fr") isFrenchOriginal = true;
+            const rawDate = baseData.first_air_date || baseData.release_date || "";
+            if (/^\d{4}/.test(rawDate)) releaseYear = parseInt(rawDate.slice(0, 4), 10);
             if (!imdbId) {
               const searchCandidates = [cleanTitle, originalTitle, cleanTitle.replace(/[:\-–—].*$/, "").trim()].filter(Boolean);
               for (const sTitle of searchCandidates) {
@@ -2343,6 +2398,8 @@ ${fName}
               if (item.original_language === "fr") isFrenchOriginal = true;
               if (!originalTitle) originalTitle = item.original_title || item.original_name || "";
               if (!cleanTitle) cleanTitle = item.title || item.name || "";
+              const rawDate = item.first_air_date || item.release_date || "";
+              if (!releaseYear && /^\d{4}/.test(rawDate)) releaseYear = parseInt(rawDate.slice(0, 4), 10);
             }
           }
         } catch {
@@ -2417,7 +2474,10 @@ ${fName}
                 contentType: type,
                 cleanTitle,
                 titleVariants,
-                isFrenchOriginal
+                isFrenchOriginal,
+                season,
+                episode,
+                releaseYear
               });
               const readyFallback = curated.streams.map((s) => finalizeStreamUrl({ ...s, verifiedReady: true }));
               const activeFallback = curated.activeStream ? readyFallback.find((s) => s.id === curated.activeStream.id) || readyFallback[0] : readyFallback[0];
@@ -2624,7 +2684,10 @@ ${fName}
             cleanTitle,
             titleVariants,
             isFrenchOriginal,
-            clientAc3
+            clientAc3,
+            season,
+            episode,
+            releaseYear
           });
           if (!curated.streams || curated.streams.length === 0) {
             return {

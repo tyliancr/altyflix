@@ -50,8 +50,9 @@ function parseStreamDetails(stream, { isFrenchOriginal = false } = {}) {
     isDownloading = !isCached;
   }
 
-  let resolution = '1080p FHD';
-  let tierKey = '1080p';
+  const isAviExt = /\.avi\b/i.test(filename) || /\.avi\b/i.test(fullText);
+  let resolution = 'SD / Auto';
+  let tierKey = 'sd';
   if (/\b(?:4k|2160p|uhd)\b/i.test(fullText)) {
     resolution = '4K Ultra HD';
     tierKey = '4k';
@@ -61,7 +62,7 @@ function parseStreamDetails(stream, { isFrenchOriginal = false } = {}) {
   } else if (/\b720p\b/i.test(fullText)) {
     resolution = '720p HD';
     tierKey = '720p';
-  } else if (/\b(?:480p|360p|sd|dvdrip|xvid|divx)\b/i.test(fullText)) {
+  } else if (/\b(?:480p|360p|sd|dvdrip|xvid|divx)\b/i.test(fullText) || isAviExt) {
     resolution = '480p SD';
     tierKey = '480p';
   } else if (/\bhd\b/i.test(fullText)) {

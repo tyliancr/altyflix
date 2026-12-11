@@ -180,6 +180,53 @@ function isTorrentRelevantToTitle(torrentText, titleCandidates) {
   return false;
 }
 
+/**
+ * Vérifie si un torrent TV correspond à la saison et à l'épisode demandés.
+ * Retourne :
+ * - 'match' : S01E01 / 1x01 / S01E01-E03 correspondant
+ * - 'wrong' : tag SxxExx ou NxNN explicite pour un AUTRE épisode/saison
+ * - 'none'  : aucun tag d'épisode (ex: compilation DVD, film, ou pack)
+ */
+function classifyTvEpisodeMatch(text, season = 1, episode = 1) {
+  const sNum = Number(season) || 1;
+  const eNum = Number(episode) || 1;
+  const norm = String(text || '').replace(/_/g, ' ');
+  const seMatches = Array.from(norm.matchAll(/\bs(\d{1,2})[\s._-]*e(\d{1,3})(?:[\s._-]*(?:-|to|à|e)?[\s._-]*e?(\d{1,3}))?\b/gi));
+  const xMatches = Array.from(norm.matchAll(/\b(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?\b/gi));
+
+  const allMatches = [
+    ...seMatches.map(m => ({ s: parseInt(m[1], 10), e1: parseInt(m[2], 10), e2: m[3] ? parseInt(m[3], 10) : parseInt(m[2], 10) })),
+    ...xMatches.map(m => ({ s: parseInt(m[1], 10), e1: parseInt(m[2], 10), e2: m[3] ? parseInt(m[3], 10) : parseInt(m[2], 10) }))
+  ];
+
+  if (allMatches.length > 0) {
+    const hits = allMatches.some(m => m.s === sNum && eNum >= m.e1 && eNum <= m.e2);
+    return hits ? 'match' : 'wrong';
+  }
+
+  if (sNum === 1) {
+    const epOnly = new RegExp(`\\b(?:ep|episode)[\\s._-]*0?${eNum}\\b`, 'i');
+    if (epOnly.test(norm)) return 'match';
+  }
+
+  return 'none';
+}
+
+function hasUnrequestedSpinoffMarker(torrentText, titleVariants, contentType = 'movie') {
+  const normText = String(torrentText || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+  const normTitles = (Array.isArray(titleVariants) ? titleVariants : [titleVariants])
+    .map(t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' '))
+    .join(' ');
+
+  const markers = ['au pluriel', 'making of', 'hors serie', 'best of', 'behind the scenes'];
+  if (String(contentType || '').toLowerCase() === 'tv') {
+    markers.push('le film', 'the movie');
+  }
+  return markers.some(m => normText.includes(m) && !normTitles.includes(m));
+}
+
 // parseBytes, isDownloadingUrl, isTorrentioErrorStream et parseStreamDetails sont importés depuis ./stream-parser.cjs
 
 /**
@@ -193,15 +240,19 @@ function curateStreams(rawStreams, provider, {
   cleanTitle = '',
   titleVariants = [],
   isFrenchOriginal = false,
-  clientAc3 = true
+  clientAc3 = true,
+  season = null,
+  episode = null,
+  releaseYear = null
 } = {}) {
   const preferVo = String(preferredLang || '').toLowerCase() === 'vo' || String(preferredLang || '').toLowerCase() === 'vostfr';
   const isMovie = String(contentType || 'movie').toLowerCase() !== 'tv';
+  const hasExplicitEpisode = !isMovie && season != null && episode != null;
   const isHd1080Plus = (s) => s.tierKey === '1080p' || s.tierKey === '4k';
 
   const allVariants = Array.from(new Set([cleanTitle, ...(Array.isArray(titleVariants) ? titleVariants : [titleVariants])].filter(Boolean)));
 
-  const validAll = rawStreams
+  const validAllPre = rawStreams
     .filter(s => {
       if (typeof s.url !== 'string' || normalizeAllowedUrl(s.url) === null || isTorrentioErrorStream(s)) return false;
       // Ne filtrer par mots-clés de titre QUE la bibliothèque perso TorBox (recherche par nom).
@@ -215,6 +266,9 @@ function curateStreams(rawStreams, provider, {
     .map((s, idx) => {
       const normalizedUrl = normalizeAllowedUrl(s.url);
       const details = parseStreamDetails(s, { isFrenchOriginal });
+      const combinedText = `${details.filename || ''} ${s.title || ''} ${s.name || ''}`;
+      const epMatch = hasExplicitEpisode ? classifyTvEpisodeMatch(combinedText, season, episode) : 'match';
+      const isSpinoffMismatch = hasUnrequestedSpinoffMarker(combinedText, allVariants, contentType);
       return {
         id: `stream-${idx}`,
         url: normalizedUrl,
@@ -250,9 +304,20 @@ function curateStreams(rawStreams, provider, {
         seeds: details.seeds,
         filename: details.filename,
         rawTitle: s.title || s.name || '',
+        epMatch,
+        isSpinoffMismatch,
         provider
       };
-    });
+    })
+    .filter(s => s.epMatch !== 'wrong');
+
+  // Pour les séries : si au moins un torrent correspond exactement à SxxExx, écarter les compilations/films sans numéro d'épisode
+  const hasExactEpMatch = hasExplicitEpisode && validAllPre.some(s => s.epMatch === 'match');
+  const epFiltered = hasExactEpMatch ? validAllPre.filter(s => s.epMatch === 'match') : validAllPre;
+
+  // Écarter les spin-offs / téléfilms spéciaux (ex: "au pluriel", "le film") si de vrais flux du titre demandé existent
+  const hasNonSpinoff = epFiltered.some(s => !s.isSpinoffMismatch);
+  const validAll = hasNonSpinoff ? epFiltered.filter(s => !s.isSpinoffMismatch) : epFiltered;
 
   // Pour les films, privilégier 1080p / 4K, mais ne jamais perdre la seule VF disponible en 720p/480p
   const movieHdPool = isMovie ? validAll.filter(isHd1080Plus) : [];
@@ -313,7 +378,18 @@ function curateStreams(rawStreams, provider, {
     if (st.tierKey === '1080p') score += 45000;
     else if (st.tierKey === '4k') score += ((st.isRemuxOrHeavyUnplayable && !enableAudioRemux) ? -60000 : 50000);
     else if (st.tierKey === '720p') score += isMovie ? -40000 : 10000;
-    else score += isMovie ? -80000 : 0;
+    else score += isMovie ? -80000 : -5000;
+
+    // 2b. Correspondance d'année de sortie (évite les remakes / spéciaux d'une autre décennie)
+    if (releaseYear && Number.isFinite(Number(releaseYear))) {
+      const targetY = Number(releaseYear);
+      const nameOnly = `${st.filename || ''} ${String(st.rawTitle || '').split('\n')[0] || ''}`;
+      const years = Array.from(nameOnly.matchAll(/\b(19\d{2}|20[0-3]\d)\b/g)).map(m => parseInt(m[1], 10));
+      if (years.length > 0) {
+        if (years.some(y => Math.abs(y - targetY) <= 1)) score += 25000;
+        else score -= 80000;
+      }
+    }
 
     // 3. Audio compatible navigateur HTML5 (AAC / MP3 / Opus) vs codecs silencieux dans Chrome (AC3 / EAC3 / DTS / TrueHD)
     // Sans remux FFmpeg (ex: Netlify serverless), un flux AAC/Opus garantit 100% de son sur tout navigateur
@@ -1123,6 +1199,7 @@ async function resolveStreamsServer({
   let isFrenchOriginal = false;
   let originalTitle = '';
   let cinemetaTitle = '';
+  let releaseYear = null;
 
   if (safeId && tmdbKey) {
     try {
@@ -1169,6 +1246,8 @@ async function resolveStreamsServer({
         if (!cleanTitle) cleanTitle = baseData.title || baseData.name || baseData.original_title || baseData.original_name || '';
         originalTitle = baseData.original_title || baseData.original_name || '';
         if (baseData.original_language === 'fr') isFrenchOriginal = true;
+        const rawDate = baseData.first_air_date || baseData.release_date || '';
+        if (/^\d{4}/.test(rawDate)) releaseYear = parseInt(rawDate.slice(0, 4), 10);
 
         // Fallback Cinemeta (couverture 100% TMDB via le catalogue Stremio)
         if (!imdbId) {
@@ -1208,6 +1287,8 @@ async function resolveStreamsServer({
           if (item.original_language === 'fr') isFrenchOriginal = true;
           if (!originalTitle) originalTitle = item.original_title || item.original_name || '';
           if (!cleanTitle) cleanTitle = item.title || item.name || '';
+          const rawDate = item.first_air_date || item.release_date || '';
+          if (!releaseYear && /^\d{4}/.test(rawDate)) releaseYear = parseInt(rawDate.slice(0, 4), 10);
         }
       }
     } catch { /* ignore */ }
@@ -1287,7 +1368,10 @@ async function resolveStreamsServer({
             contentType: type,
             cleanTitle,
             titleVariants,
-            isFrenchOriginal
+            isFrenchOriginal,
+            season,
+            episode,
+            releaseYear
           });
           const readyFallback = curated.streams.map(s => finalizeStreamUrl({ ...s, verifiedReady: true }));
           const activeFallback = curated.activeStream ? (readyFallback.find(s => s.id === curated.activeStream.id) || readyFallback[0]) : readyFallback[0];
@@ -1521,7 +1605,10 @@ async function resolveStreamsServer({
       cleanTitle,
       titleVariants,
       isFrenchOriginal,
-      clientAc3
+      clientAc3,
+      season,
+      episode,
+      releaseYear
     });
 
     if (!curated.streams || curated.streams.length === 0) {

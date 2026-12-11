@@ -626,3 +626,43 @@ test('Debrid Stream Resolver: Aucun flux muet sur Chrome/Brave (Raiponce AC3 rep
   assert.equal(edgeChoice.activeStream.isFrench, true);
 });
 
+test('Debrid Stream Resolver: Filtrage strict épisode TV, rejet spin-offs (au pluriel) et compilations AVI sans SxxExx', () => {
+  const streams = [
+    {
+      name: '[TB+] Torrentio',
+      title: '[ Torrent911.io ] Un.gars.une.fille.au.pluriel.S01E01.FRENCH.WEBRip.x264.mp4\n👤 12 💾 950 MB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/tok/s1/au_pluriel.mp4'
+    },
+    {
+      name: '[TB+] Torrentio',
+      title: 'Un.gars.une.fille.1999.S01E01.FRENCH.1080p.WEB.H264-FW.mkv\n👤 8 💾 420 MB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/tok/s0/real_s01e01.mkv'
+    },
+    {
+      name: '[TB+] Torrentio',
+      title: 'Un Gars Une Fille 1 - À La Maison.avi\n👤 4 💾 626.37 MB ⚙️ ThePirateBay',
+      url: 'https://torrentio.strem.fun/resolve/torbox/tok/s2/compil.avi'
+    },
+    {
+      name: '[TB+] Torrentio',
+      title: 'Un.gars.une.fille.1999.S01E02.FRENCH.1080p.WEB.H264-FW.mkv\n👤 10 💾 410 MB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/tok/s3/wrong_ep.mkv'
+    }
+  ];
+
+  const curated = curateStreams(streams, 'torbox', {
+    contentType: 'tv',
+    cleanTitle: 'Un gars, une fille',
+    season: 1,
+    episode: 1,
+    releaseYear: 1999,
+    preferredLang: 'vf',
+    enableAudioRemux: true,
+    enableAviTranscode: true
+  });
+
+  assert.equal(curated.streams.length, 1, 'Seul le vrai S01E01 (1999) doit rester après filtrage');
+  assert.ok(curated.activeStream.url.includes('real_s01e01.mkv'));
+  assert.equal(curated.activeStream.quality, '1080p FHD');
+});
+

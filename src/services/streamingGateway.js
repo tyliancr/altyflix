@@ -1082,7 +1082,8 @@ export async function fetchSubtitlesForContent({ id, imdbId: initialImdbId, type
                     label: frCount === 1 ? 'Français' : `Français (Option ${frCount})`,
                     hint: sub.hint || '',
                     fps: sub.fps || null,
-                    url: sub.url,
+                    source: sub.source || 'opensubtitles-v3',
+                    url: apiUrl(sub.url),
                     encoding: 'utf-8'
                 });
             } else if ((rawLang === 'en' || rawLang === 'eng') && externalEnCount < 3) {
@@ -1095,7 +1096,8 @@ export async function fetchSubtitlesForContent({ id, imdbId: initialImdbId, type
                     label: enCount === 1 ? 'Anglais' : `Anglais (Option ${enCount})`,
                     hint: sub.hint || '',
                     fps: sub.fps || null,
-                    url: sub.url,
+                    source: sub.source || 'opensubtitles-v3',
+                    url: apiUrl(sub.url),
                     encoding: 'utf-8'
                 });
             }
@@ -1116,7 +1118,7 @@ export async function fetchSubtitlesForContent({ id, imdbId: initialImdbId, type
                         const rawLang = String(sub.lang || '').toLowerCase();
                         const canon = canonicalSubUrl(sub?.url);
                         if (!canon || seenUrls.has(canon)) continue;
-                        if ((rawLang === 'fre' || rawLang === 'fra' || rawLang === 'fr') && needStremFr && externalFrCount < 3) {
+                        if ((rawLang === 'fre' || rawLang === 'fra' || rawLang === 'fr') && needStremFr && externalFrCount < 4) {
                             frCount++;
                             externalFrCount++;
                             seenUrls.add(canon);
@@ -1125,10 +1127,12 @@ export async function fetchSubtitlesForContent({ id, imdbId: initialImdbId, type
                                 lang: 'fr',
                                 label: frCount === 1 ? 'Français' : `Français (Option ${frCount})`,
                                 hint: '',
+                                fps: sub.fpsMilli ? Number((Number(sub.fpsMilli) / 1000).toFixed(3)) : null,
+                                source: 'opensubtitles-v3',
                                 url: sub.url,
                                 encoding: sub.SubEncoding || 'utf-8'
                             });
-                        } else if ((rawLang === 'eng' || rawLang === 'en') && needStremEn && externalEnCount < 2) {
+                        } else if ((rawLang === 'eng' || rawLang === 'en') && needStremEn && externalEnCount < 3) {
                             enCount++;
                             externalEnCount++;
                             seenUrls.add(canon);
@@ -1137,6 +1141,8 @@ export async function fetchSubtitlesForContent({ id, imdbId: initialImdbId, type
                                 lang: 'en',
                                 label: enCount === 1 ? 'Anglais' : `Anglais (Option ${enCount})`,
                                 hint: '',
+                                fps: sub.fpsMilli ? Number((Number(sub.fpsMilli) / 1000).toFixed(3)) : null,
+                                source: 'opensubtitles-v3',
                                 url: sub.url,
                                 encoding: sub.SubEncoding || 'utf-8'
                             });

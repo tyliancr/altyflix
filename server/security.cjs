@@ -245,9 +245,9 @@ function rankOpenSubtitles(osList, { filename = '', limit = 4 } = {}) {
     return true;
   });
 
-  const scored = candidates.map(s => {
+  const scored = candidates.map((s, idx) => {
     const raw = `${s.SubFileName || ''} ${s.MovieReleaseName || ''}`.toLowerCase();
-    let score = 0;
+    let score = Number.isFinite(s._baseOrderScore) ? s._baseOrderScore : 0;
 
     // Popularité et note OpenSubtitles
     const downloads = Math.max(0, parseInt(s.SubDownloadsCnt || '0', 10) || 0);
@@ -289,10 +289,10 @@ function rankOpenSubtitles(osList, { filename = '', limit = 4 } = {}) {
       score += Math.min(2500, tokenHits * 500);
     }
 
-    return { item: s, score, hint: buildSubtitleHint(s) };
+    return { item: s, score, idx, hint: buildSubtitleHint(s) };
   });
 
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
 
   // Dédupliquer par URL de téléchargement
   const seen = new Set();
@@ -300,10 +300,46 @@ function rankOpenSubtitles(osList, { filename = '', limit = 4 } = {}) {
   for (const entry of scored) {
     if (seen.has(entry.item.SubDownloadLink)) continue;
     seen.add(entry.item.SubDownloadLink);
-    out.push(entry);
+    out.push({ item: entry.item, score: entry.score, hint: entry.hint });
     if (out.length >= limit) break;
   }
   return out;
+}
+
+/**
+ * Classe les sous-titres renvoyés par Stremio OpenSubtitles v3 (opensubtitles-v3.strem.io).
+ */
+function rankOpenSubtitlesV3(v3List, { filename = '', limit = 4 } = {}) {
+  if (!Array.isArray(v3List)) return [];
+  const normalized = v3List.map((s, idx) => {
+    const fileName = String(s?.subtitleFileName || '');
+    const releaseName = String(s?.movieReleaseName || '');
+    const extMatch = fileName.match(/\.([a-z0-9]{2,4})$/i);
+    const ext = extMatch ? extMatch[1].toLowerCase() : '';
+    const subFormat = (ext === 'sub' || ext === 'idx' || ext === 'ass' || ext === 'ssa') ? ext : 'srt';
+    const fpsMilli = Number(s?.fpsMilli);
+    const fpsStr = Number.isFinite(fpsMilli) && fpsMilli > 0 ? String(fpsMilli / 1000) : '';
+    const isHi = /\b(?:sdh|hi|hearing\.?impaired)\b/i.test(`${fileName} ${releaseName}`);
+    return {
+      SubDownloadLink: s?.url || '',
+      SubFileName: fileName,
+      MovieReleaseName: releaseName,
+      MovieFPS: fpsStr,
+      SubFormat: subFormat,
+      SubDownloadsCnt: '0',
+      SubRating: '0',
+      SubHearingImpaired: isHi ? '1' : '0',
+      _baseOrderScore: Math.max(0, 600 - idx * 20),
+      _rawV3: s
+    };
+  });
+
+  return rankOpenSubtitles(normalized, { filename, limit }).map(({ item, score, hint }) => ({
+    item: item._rawV3,
+    fps: item.MovieFPS ? Number(parseFloat(item.MovieFPS).toFixed(3)) : null,
+    score,
+    hint
+  }));
 }
 
 module.exports = {
@@ -322,5 +358,6 @@ module.exports = {
   readBoundedBuffer,
   decodeSubtitleBuffer,
   cleanSubtitleToVtt,
-  rankOpenSubtitles
+  rankOpenSubtitles,
+  rankOpenSubtitlesV3
 };

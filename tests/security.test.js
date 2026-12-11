@@ -9,7 +9,7 @@ import { getContentType, sanitizeReturnUrl } from '../src/utils/helpers.js';
 
 const {
   tmdbUrl, validateStreams, arteLimit, BoundedCache, createRateLimiter, fetchJson,
-  cleanSubtitleToVtt, normalizeAllowedSubtitleUrl, rankOpenSubtitles
+  cleanSubtitleToVtt, normalizeAllowedSubtitleUrl, rankOpenSubtitles, rankOpenSubtitlesV3
 } = security;
 const require = createRequire(import.meta.url);
 process.env.TMDB_API_KEY = 'test-key-not-a-real-credential';
@@ -111,6 +111,8 @@ test('subtitle helpers clean ad cues, handle blank whitespace lines and block SS
   assert.equal(allAds, 'WEBVTT\n\n');
 
   assert.equal(normalizeAllowedSubtitleUrl('https://dl.opensubtitles.org/en/download/file/123'), 'https://dl.opensubtitles.org/en/download/file/123');
+  assert.equal(normalizeAllowedSubtitleUrl('https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/45899'), 'https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/45899');
+  assert.equal(normalizeAllowedSubtitleUrl('https://opensubtitles-v3.strem.io/subtitles/movie/tt0133093.json'), 'https://opensubtitles-v3.strem.io/subtitles/movie/tt0133093.json');
   assert.equal(normalizeAllowedSubtitleUrl('https://dl.opensubtitles.org/file\r\nX-Test:1'), null);
   assert.equal(normalizeAllowedSubtitleUrl('http://127.0.0.1/sub.srt'), null);
 
@@ -122,6 +124,17 @@ test('subtitle helpers clean ad cues, handle blank whitespace lines and block SS
   assert.equal(ranked.length, 1);
   assert.equal(ranked[0].item.SubFileName, 'Show.S01E01.WEB-DL.srt');
   assert.equal(Number.isFinite(ranked[0].score), true);
+
+  const rankedV3 = rankOpenSubtitlesV3([
+    { id: '1', url: 'https://subs5.strem.io/en/download/file/1', subtitleFileName: 'Matrix.DVDRip.CD1.srt', movieReleaseName: 'Matrix DVDRip', fpsMilli: 25000 },
+    { id: '2', url: 'https://subs5.strem.io/en/download/file/2', subtitleFileName: 'Matrix.1999.DVDRip.srt', movieReleaseName: 'Matrix DVDRip', fpsMilli: 25000 },
+    { id: '3', url: 'https://subs5.strem.io/en/download/file/3', subtitleFileName: 'Matrix.1999.1080p.BluRay.x264-GROUP.srt', movieReleaseName: 'The.Matrix.1999.1080p.BluRay', fpsMilli: 23976 },
+    { id: '4', url: 'http://127.0.0.1/evil.srt', subtitleFileName: 'Evil.srt', movieReleaseName: 'Evil', fpsMilli: 23976 },
+  ], { filename: 'The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv', limit: 3 });
+  assert.equal(rankedV3.length, 2);
+  assert.equal(rankedV3[0].item.id, '3');
+  assert.equal(rankedV3[0].fps, 23.976);
+  assert.equal(rankedV3[0].hint, 'BluRay · 23.976');
 });
 
 test('Netlify API function enforces health, SSRF and CRLF protections', async () => {

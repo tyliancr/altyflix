@@ -1084,9 +1084,9 @@ ${kept.join("\n\n")}`;
         if (isSplitRe.test(nameStr)) return false;
         return true;
       });
-      const scored = candidates.map((s) => {
+      const scored = candidates.map((s, idx) => {
         const raw = `${s.SubFileName || ""} ${s.MovieReleaseName || ""}`.toLowerCase();
-        let score = 0;
+        let score = Number.isFinite(s._baseOrderScore) ? s._baseOrderScore : 0;
         const downloads = Math.max(0, parseInt(s.SubDownloadsCnt || "0", 10) || 0);
         score += Math.min(1500, Math.log10(downloads + 1) * 400);
         score += (parseFloat(s.SubRating) || 0) * 40;
@@ -1117,18 +1117,49 @@ ${kept.join("\n\n")}`;
           }
           score += Math.min(2500, tokenHits * 500);
         }
-        return { item: s, score, hint: buildSubtitleHint(s) };
+        return { item: s, score, idx, hint: buildSubtitleHint(s) };
       });
-      scored.sort((a, b) => b.score - a.score);
+      scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
       const seen = /* @__PURE__ */ new Set();
       const out = [];
       for (const entry of scored) {
         if (seen.has(entry.item.SubDownloadLink)) continue;
         seen.add(entry.item.SubDownloadLink);
-        out.push(entry);
+        out.push({ item: entry.item, score: entry.score, hint: entry.hint });
         if (out.length >= limit) break;
       }
       return out;
+    }
+    function rankOpenSubtitlesV32(v3List, { filename = "", limit = 4 } = {}) {
+      if (!Array.isArray(v3List)) return [];
+      const normalized = v3List.map((s, idx) => {
+        const fileName = String(s?.subtitleFileName || "");
+        const releaseName = String(s?.movieReleaseName || "");
+        const extMatch = fileName.match(/\.([a-z0-9]{2,4})$/i);
+        const ext = extMatch ? extMatch[1].toLowerCase() : "";
+        const subFormat = ext === "sub" || ext === "idx" || ext === "ass" || ext === "ssa" ? ext : "srt";
+        const fpsMilli = Number(s?.fpsMilli);
+        const fpsStr = Number.isFinite(fpsMilli) && fpsMilli > 0 ? String(fpsMilli / 1e3) : "";
+        const isHi = /\b(?:sdh|hi|hearing\.?impaired)\b/i.test(`${fileName} ${releaseName}`);
+        return {
+          SubDownloadLink: s?.url || "",
+          SubFileName: fileName,
+          MovieReleaseName: releaseName,
+          MovieFPS: fpsStr,
+          SubFormat: subFormat,
+          SubDownloadsCnt: "0",
+          SubRating: "0",
+          SubHearingImpaired: isHi ? "1" : "0",
+          _baseOrderScore: Math.max(0, 600 - idx * 20),
+          _rawV3: s
+        };
+      });
+      return rankOpenSubtitles2(normalized, { filename, limit }).map(({ item, score, hint }) => ({
+        item: item._rawV3,
+        fps: item.MovieFPS ? Number(parseFloat(item.MovieFPS).toFixed(3)) : null,
+        score,
+        hint
+      }));
     }
     module.exports = {
       SECURITY_HEADERS: SECURITY_HEADERS2,
@@ -1146,7 +1177,8 @@ ${kept.join("\n\n")}`;
       readBoundedBuffer: readBoundedBuffer2,
       decodeSubtitleBuffer: decodeSubtitleBuffer2,
       cleanSubtitleToVtt: cleanSubtitleToVtt2,
-      rankOpenSubtitles: rankOpenSubtitles2
+      rankOpenSubtitles: rankOpenSubtitles2,
+      rankOpenSubtitlesV3: rankOpenSubtitlesV32
     };
   }
 });
@@ -2780,7 +2812,8 @@ var {
   readBoundedBuffer,
   decodeSubtitleBuffer,
   cleanSubtitleToVtt,
-  rankOpenSubtitles
+  rankOpenSubtitles,
+  rankOpenSubtitlesV3
 } = import_security.default;
 var memoryCache = new BoundedCache(200);
 function getEnv(name, fallback = "") {
@@ -3096,8 +3129,60 @@ async function handleRequest(req) {
           }
         }
         const formatted = [];
+        let frCount = 0;
+        let enCount = 0;
+        if (imdbId) {
+          try {
+            const stremPath = safeType === "tv" ? `https://opensubtitles-v3.strem.io/subtitles/series/${imdbId}:${safeSeason}:${safeEpisode}.json` : `https://opensubtitles-v3.strem.io/subtitles/movie/${imdbId}.json`;
+            const stremRes = await fetch(stremPath, {
+              headers: { Accept: "application/json" },
+              redirect: "error",
+              signal: AbortSignal.timeout(4500)
+            });
+            if (stremRes.ok) {
+              const data = await stremRes.json();
+              const list = Array.isArray(data?.subtitles) ? data.subtitles : [];
+              const frRawV3 = [];
+              const enRawV3 = [];
+              for (const s of list) {
+                const rawLang = String(s?.lang || "").toLowerCase();
+                if (rawLang === "fre" || rawLang === "fra" || rawLang === "fr") frRawV3.push(s);
+                else if (rawLang === "eng" || rawLang === "en") enRawV3.push(s);
+              }
+              rankOpenSubtitlesV3(frRawV3, { filename: safeFilename, limit: 4 }).forEach(({ item: s, hint, fps }, idx) => {
+                const safeSubUrl = normalizeAllowedSubtitleUrl(s.url);
+                if (!safeSubUrl) return;
+                frCount++;
+                formatted.push({
+                  id: `v3-fr-${idx}`,
+                  label: frCount === 1 ? "Fran\xE7ais" : `Fran\xE7ais (Option ${frCount})`,
+                  hint,
+                  fps,
+                  lang: "fr",
+                  source: "opensubtitles-v3",
+                  url: `/api/subtitles-vtt?url=${encodeURIComponent(safeSubUrl)}`
+                });
+              });
+              rankOpenSubtitlesV3(enRawV3, { filename: safeFilename, limit: 3 }).forEach(({ item: s, hint, fps }, idx) => {
+                const safeSubUrl = normalizeAllowedSubtitleUrl(s.url);
+                if (!safeSubUrl) return;
+                enCount++;
+                formatted.push({
+                  id: `v3-en-${idx}`,
+                  label: enCount === 1 ? "Anglais" : `Anglais (Option ${enCount})`,
+                  hint,
+                  fps,
+                  lang: "en",
+                  source: "opensubtitles-v3",
+                  url: `/api/subtitles-vtt?url=${encodeURIComponent(safeSubUrl)}`
+                });
+              });
+            }
+          } catch {
+          }
+        }
         const cleanImdb = imdbId ? imdbId.replace("tt", "") : null;
-        if (cleanImdb) {
+        if (cleanImdb && (frCount === 0 || enCount === 0)) {
           const fetchOsLang = async (osLang, timeoutMs) => {
             try {
               const osUrl = safeType === "tv" ? `https://rest.opensubtitles.org/search/sublanguageid-${osLang}/imdbid-${cleanImdb}/season-${safeSeason}/episode-${safeEpisode}` : `https://rest.opensubtitles.org/search/sublanguageid-${osLang}/imdbid-${cleanImdb}`;
@@ -3110,68 +3195,36 @@ async function handleRequest(req) {
             }
           };
           const [frRaw, enRaw] = await Promise.all([
-            fetchOsLang("fre", 4e3),
-            fetchOsLang("eng", 3500)
+            frCount === 0 ? fetchOsLang("fre", 3500) : Promise.resolve([]),
+            enCount === 0 ? fetchOsLang("eng", 3e3) : Promise.resolve([])
           ]);
-          rankOpenSubtitles(frRaw, { filename: safeFilename, limit: 4 }).forEach(({ item: s, hint }, idx) => {
-            formatted.push({
-              id: `fr-os-${idx}`,
-              label: idx === 0 ? "Fran\xE7ais" : `Fran\xE7ais (Option ${idx + 1})`,
-              hint,
-              fps: parseFloat(s.MovieFPS) || null,
-              lang: "fr",
-              url: `/api/subtitles-vtt?url=${encodeURIComponent(s.SubDownloadLink)}`
+          if (frCount === 0) {
+            rankOpenSubtitles(frRaw, { filename: safeFilename, limit: 4 }).forEach(({ item: s, hint }, idx) => {
+              frCount++;
+              formatted.push({
+                id: `fr-os-${idx}`,
+                label: frCount === 1 ? "Fran\xE7ais" : `Fran\xE7ais (Option ${frCount})`,
+                hint,
+                fps: parseFloat(s.MovieFPS) || null,
+                lang: "fr",
+                source: "opensubtitles-rest",
+                url: `/api/subtitles-vtt?url=${encodeURIComponent(s.SubDownloadLink)}`
+              });
             });
-          });
-          rankOpenSubtitles(enRaw, { filename: safeFilename, limit: 3 }).forEach(({ item: s, hint }, idx) => {
-            formatted.push({
-              id: `en-os-${idx}`,
-              label: idx === 0 ? "Anglais" : `Anglais (Option ${idx + 1})`,
-              hint,
-              fps: parseFloat(s.MovieFPS) || null,
-              lang: "en",
-              url: `/api/subtitles-vtt?url=${encodeURIComponent(s.SubDownloadLink)}`
+          }
+          if (enCount === 0) {
+            rankOpenSubtitles(enRaw, { filename: safeFilename, limit: 3 }).forEach(({ item: s, hint }, idx) => {
+              enCount++;
+              formatted.push({
+                id: `en-os-${idx}`,
+                label: enCount === 1 ? "Anglais" : `Anglais (Option ${enCount})`,
+                hint,
+                fps: parseFloat(s.MovieFPS) || null,
+                lang: "en",
+                source: "opensubtitles-rest",
+                url: `/api/subtitles-vtt?url=${encodeURIComponent(s.SubDownloadLink)}`
+              });
             });
-          });
-        }
-        if (formatted.length === 0 && imdbId) {
-          try {
-            const stremPath = safeType === "tv" ? `https://opensubtitles-v3.strem.io/subtitles/series/${imdbId}:${safeSeason}:${safeEpisode}.json` : `https://opensubtitles-v3.strem.io/subtitles/movie/${imdbId}.json`;
-            const stremRes = await fetch(stremPath, { redirect: "error", signal: AbortSignal.timeout(3500) });
-            if (stremRes.ok) {
-              const data = await stremRes.json();
-              const list = Array.isArray(data?.subtitles) ? data.subtitles : [];
-              let frAdded = 0;
-              let enAdded = 0;
-              for (const s of list) {
-                const rawLang = String(s.lang || "").toLowerCase();
-                const isFr = rawLang === "fre" || rawLang === "fra" || rawLang === "fr";
-                const isEn = rawLang === "eng" || rawLang === "en";
-                if (!isFr && !isEn) continue;
-                if (isFr && frAdded >= 3) continue;
-                if (isEn && enAdded >= 2) continue;
-                const safeSubUrl = normalizeAllowedSubtitleUrl(s.url);
-                if (!safeSubUrl) continue;
-                if (isFr) {
-                  frAdded++;
-                  formatted.push({
-                    id: `strem-fr-${frAdded}`,
-                    label: frAdded === 1 ? "Fran\xE7ais" : `Fran\xE7ais (Option ${frAdded})`,
-                    lang: "fr",
-                    url: `/api/subtitles-vtt?url=${encodeURIComponent(safeSubUrl)}`
-                  });
-                } else {
-                  enAdded++;
-                  formatted.push({
-                    id: `strem-en-${enAdded}`,
-                    label: enAdded === 1 ? "Anglais" : `Anglais (Option ${enAdded})`,
-                    lang: "en",
-                    url: `/api/subtitles-vtt?url=${encodeURIComponent(safeSubUrl)}`
-                  });
-                }
-              }
-            }
-          } catch {
           }
         }
         return jsonResponse({ success: true, subtitles: formatted }, 200, {
